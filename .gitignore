@@ -18,3 +18,11 @@ data/
 # keys
 *.pem
 *.key
+
+# Sensitive generated files
+*.tfplan
+crash.log
+gha-creds-*.json
+*.sql.gz
+*.kubeconfig
+!/terraform/terraform.tfvars

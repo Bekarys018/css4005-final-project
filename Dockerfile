@@ -18,6 +18,9 @@ WORKDIR /app
 COPY --from=build /venv /venv
 COPY app ./app
 RUN mkdir -p /app/data/uploads && chown -R app:app /app/data
+ARG GIT_SHA=""
+ARG APP_VERSION=dev
+ENV GIT_SHA=${GIT_SHA} APP_VERSION=${APP_VERSION}
 USER app
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \

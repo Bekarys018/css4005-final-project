@@ -1,0 +1,16 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: campus-app
+  namespace: app
+spec:
+  ingressClassName: traefik          # k3s ships Traefik; no host => answers for any Host header (LB health checks)
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: campus-app
+                port: {number: 80}

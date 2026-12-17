@@ -1,25 +1,174 @@
-# Starting point only: lint + tests. Extending it (build, security scans,
-# push to a registry, deploy, rollback) is part of your project.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "deploy the current commit, or roll back to the previous revision"
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
 
 permissions:
   contents: read
 
+env:
+  PREFIX: ci-abdulla-bekarys-2637
+  REGION: us-central1
+  ZONE: us-central1-a
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
+    if: github.event.inputs.action != 'rollback'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
-      - run: pip install -r requirements-dev.txt
-      - run: ruff check . && ruff format --check .
-      - run: pytest -q
+      - name: lint + tests (includes variant conformance + password policy tests)
+        run: make venv && make lint && make test
+
+  terraform:
+    if: github.event.inputs.action != 'rollback'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: fmt + validate (platform)
+        working-directory: terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: validate (bootstrap)
+        working-directory: terraform/bootstrap
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+  secrets-scan:
+    if: github.event.inputs.action != 'rollback'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # whole history
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  iac-scan:
+    if: github.event.inputs.action != 'rollback'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy config scan (Terraform, Kubernetes, Dockerfile) - report for the findings table
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          format: table
+          exit-code: "0"
+
+  build:
+    needs: [test, terraform, secrets-scan, iac-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: echo "image=${REGION}-docker.pkg.dev/${{ vars.GCP_PROJECT }}/${PREFIX}-docker/campus-app:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+      - name: Build image
+        run: docker build --build-arg GIT_SHA=${{ github.sha }} --build-arg APP_VERSION=${{ github.sha }} -t campus-app:${{ github.sha }} .
+      - name: Trivy image scan (fail on CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: campus-app:${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Authenticate to Google Cloud (OIDC, no keys)
+        if: github.event_name != 'pull_request'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CI_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+        if: github.event_name != 'pull_request'
+      - name: Push to Artifact Registry (immutable tag = git SHA)
+        if: github.event_name != 'pull_request'
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" -q
+          if gcloud artifacts docker images describe "$IMAGE" >/dev/null 2>&1; then
+            echo "tag already exists, not pushing again"
+          else
+            docker tag campus-app:${{ github.sha }} "$IMAGE"
+            docker push "$IMAGE"
+          fi
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.event.inputs.action != 'rollback'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CI_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - uses: azure/setup-kubectl@v4
+      - name: IAP tunnel to the private k3s API
+        run: |
+          gcloud compute start-iap-tunnel "${PREFIX}-k3s-server" 6443 --local-host-port=localhost:6443 --zone "$ZONE" > /tmp/tunnel.log 2>&1 &
+          for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/6443) 2>/dev/null && break; sleep 2; done
+          (echo > /dev/tcp/127.0.0.1/6443) || { cat /tmp/tunnel.log; exit 1; }
+      - run: scripts/ci-kubeconfig.sh
+      - name: Deploy (rolling update; automatic rollback if not ready)
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: scripts/deploy.sh
+
+  rollback:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'rollback'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CI_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - uses: azure/setup-kubectl@v4
+      - name: IAP tunnel to the private k3s API
+        run: |
+          gcloud compute start-iap-tunnel "${PREFIX}-k3s-server" 6443 --local-host-port=localhost:6443 --zone "$ZONE" > /tmp/tunnel.log 2>&1 &
+          for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/6443) 2>/dev/null && break; sleep 2; done
+      - run: scripts/ci-kubeconfig.sh
+      - name: Roll back to the previous revision
+        run: |
+          kubectl -n app rollout history deploy/campus-app
+          kubectl -n app rollout undo deploy/campus-app
+          kubectl -n app rollout status deploy/campus-app --timeout=180s

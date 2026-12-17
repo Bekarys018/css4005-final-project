@@ -58,6 +58,22 @@ class GCSStorage:
     def get(self, key: str) -> bytes:
         return self.bucket.blob(key).download_as_bytes()
 
+    def signed_url(self, key: str) -> str:
+        from datetime import timedelta
+
+        import google.auth
+        from google.auth.transport.requests import Request
+
+        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        credentials.refresh(Request())
+        return self.bucket.blob(key).generate_signed_url(
+            version="v4",
+            expiration=timedelta(minutes=5),
+            method="GET",
+            service_account_email=credentials.service_account_email,
+            access_token=credentials.token,
+        )
+
     def check(self) -> bool:
         try:
             return self.bucket.exists()

@@ -9,7 +9,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -19,7 +19,7 @@ from .config import ConfigError, Settings, load_settings
 from .db import Database, Item
 from .logs import setup_logging
 from .security import check_password
-from .storage import make_storage
+from .storage import GCSStorage, make_storage
 
 log = logging.getLogger("campus")
 HOSTNAME = socket.gethostname()
@@ -206,6 +206,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item = get_or_404(s, item_id)
             if not item.attachment_key:
                 raise HTTPException(404, "no attachment")
+            if isinstance(storage, GCSStorage):
+                return RedirectResponse(
+                    storage.signed_url(item.attachment_key), headers={"Cache-Control": "private, no-store"}
+                )
             data = storage.get(item.attachment_key)
             headers = {"content-disposition": f'attachment; filename="{item.attachment_name}"'}
             return Response(data, media_type=item.attachment_type or "application/octet-stream", headers=headers)
