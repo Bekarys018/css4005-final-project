@@ -1,0 +1,19 @@
+logging:
+  receivers:
+    campus_app:
+      type: files
+      include_paths:
+        - /var/log/pods/app_campus-app-*/app/*.log
+  processors:
+    cri_parser:
+      type: parse_regex
+      field: message
+      regex: '^[^ ]+ (stdout|stderr) [FP] (?<message>.*)$'
+    json_parser:
+      type: parse_json
+      field: message
+  service:
+    pipelines:
+      app_logs:
+        receivers: [campus_app]
+        processors: [cri_parser, json_parser]

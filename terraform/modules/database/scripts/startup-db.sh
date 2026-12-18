@@ -44,6 +44,22 @@ UUID=$(blkid -s UUID -o value "$DEV")
 grep -q "$UUID" /etc/fstab || echo "UUID=$UUID /var/lib/mysql ext4 discard,defaults,nofail 0 2" >> /etc/fstab
 rmdir /var/lib/mysql/lost+found 2>/dev/null || true
 
+
+# Prepare existing replica data before package configuration.
+if [ "$ROLE" = "replica" ] && [ -f /var/lib/mysql/.platform-configured ] && ! dpkg-query -W -f='${Status}' mysql-server 2>/dev/null | grep -qx 'install ok installed'; then
+  mkdir -p /etc/mysql/mysql.conf.d
+  cat > /etc/mysql/mysql.conf.d/99-platform.cnf <<CNF
+[mysqld]
+bind-address = 127.0.0.1
+server-id = ${SERVER_ID}
+gtid_mode = ON
+enforce_gtid_consistency = ON
+log_replica_updates = ON
+persisted_globals_load = OFF
+skip_replica_start = ON
+CNF
+fi
+
 # ---------- 2. Install MySQL ----------
 dpkg -s mysql-server >/dev/null 2>&1 || { apt-get update -y; apt-get install -y mysql-server; }
 

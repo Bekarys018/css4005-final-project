@@ -1,0 +1,17 @@
+metrics:
+  receivers:
+    mysql:
+      type: mysql
+      collection_interval: 60s
+  service:
+    pipelines:
+      mysql:
+        receivers: [mysql]
+logging:
+  receivers:
+    mysql_error:
+      type: mysql_error
+  service:
+    pipelines:
+      mysql:
+        receivers: [mysql_error]
